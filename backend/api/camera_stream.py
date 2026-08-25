@@ -51,9 +51,10 @@ class RealSenseCamera:
         self.demo              = False
         self._rs_active        = False
         self._rs_pipe          = None
-        self._rs_align         = None
+        self._rs_align           = None
+        self._rs_depth_active    = False
         self.current_depth_frame = None
-        self._depth_scale      = 0.001
+        self._depth_scale        = 0.001
 
     def start(self, width: int = 640, height: int = 480, fps: int = 30, source: str | None = None):
         self._width  = width
@@ -100,21 +101,34 @@ class RealSenseCamera:
                     pipe = rs.pipeline()
                     cfg  = rs.config()
                     cfg.enable_stream(rs.stream.color, width, height, rs.format.bgr8, fps)
-                    cfg.enable_stream(rs.stream.depth, width, height, rs.format.z16, fps)
+                    # Intentar habilitar profundidad; si falla ese config, probar sin tamaño fijo
+                    try:
+                        cfg.enable_stream(rs.stream.depth, width, height, rs.format.z16, fps)
+                    except Exception as e_depth:
+                        logger.warning(f"Depth stream con {width}x{height}@{fps} falló ({e_depth}), probando resolución automática")
+                        cfg.enable_stream(rs.stream.depth)
                     profile = pipe.start(cfg)
-                    depth_sensor = profile.get_device().first_depth_sensor()
-                    self._depth_scale = depth_sensor.get_depth_scale()
-                    self._rs_align  = rs.align(rs.stream.color)
+                    try:
+                        depth_sensor = profile.get_device().first_depth_sensor()
+                        self._depth_scale = depth_sensor.get_depth_scale()
+                        self._rs_align  = rs.align(rs.stream.color)
+                        self._rs_depth_active = True
+                        logger.info(f"✅ RealSense profundidad activa (scale={self._depth_scale:.4f} m/unit)")
+                    except Exception as e_sensor:
+                        logger.warning(f"Sensor de profundidad no disponible: {e_sensor} — solo color activo")
+                        self._rs_depth_active = False
                     self._rs_pipe   = pipe
                     self._rs_active = True
-                except Exception:
+                except Exception as e:
+                    logger.error(f"❌ RealSense init falló: {type(e).__name__}: {e}")
                     self._rs_active = False
 
             t = threading.Thread(target=_go, daemon=True)
             t.start()
-            t.join(timeout=3.0)
+            t.join(timeout=6.0)
             if self._rs_active:
-                logger.info("✅ RealSense iniciada vía pyrealsense2")
+                depth_str = "con profundidad" if getattr(self, '_rs_depth_active', False) else "solo color (sin profundidad)"
+                logger.info(f"✅ RealSense iniciada vía pyrealsense2 — {depth_str}")
                 return True
             self._rs_active = False
             logger.warning("RealSense no disponible (timeout o sin dispositivo)")
@@ -144,10 +158,10 @@ class RealSenseCamera:
         if self._rs_active and self._rs_pipe is not None:
             try:
                 frames = self._rs_pipe.wait_for_frames()
-                if self._rs_align is not None:
+                if self._rs_align is not None and self._rs_depth_active:
                     frames = self._rs_align.process(frames)
                 cf = frames.get_color_frame()
-                df = frames.get_depth_frame()
+                df = frames.get_depth_frame() if self._rs_depth_active else None
                 if cf is not None:
                     self.current_depth_frame = np.asanyarray(df.get_data()) if df else None
                     return np.asanyarray(cf.get_data())
@@ -448,15 +462,26 @@ async def stop_camera():
 
 @router.get("/status")
 async def camera_status():
+    if camera.demo:
+        source = "demo"
+    elif camera._rs_active:
+        source = "realsense"
+    elif camera._device_index is not None:
+        source = f"uvc:/dev/video{camera._device_index}"
+    else:
+        source = "unknown"
     return {
-        "running":    camera.running,
-        "has_frame":  camera.current_frame is not None,
-        "demo":       camera.demo,
-        "device":     "demo" if camera.demo else (f"/dev/video{camera._device_index}" if camera._device_index is not None else None),
-        "resolution": f"{camera._width}x{camera._height}",
-        "fps":        camera._fps,
-        "ws_clients": len(_ws_clients),
-        "vision":     detector.get_status(),
+        "running":        camera.running,
+        "has_frame":      camera.current_frame is not None,
+        "demo":           camera.demo,
+        "source":         source,
+        "realsense":      camera._rs_active,
+        "depth_active":   camera._rs_depth_active,
+        "depth_scale":    round(camera._depth_scale, 6) if camera._rs_depth_active else None,
+        "resolution":     f"{camera._width}x{camera._height}",
+        "fps":            camera._fps,
+        "ws_clients":     len(_ws_clients),
+        "vision":         detector.get_status(),
     }
 
 
