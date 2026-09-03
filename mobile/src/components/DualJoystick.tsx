@@ -5,6 +5,7 @@ interface DualJoystickProps {
   onLeftMove: (x: number, y: number) => void;
   onRightMove: (x: number, y: number) => void;
   onLeftTouchActive?: (active: boolean) => void;
+  onRightTouchActive?: (active: boolean) => void;
   leftSize: number;
   rightSize: number;
   leftColor?: string;
@@ -16,12 +17,15 @@ export const DualJoystick: React.FC<DualJoystickProps> = ({
   onLeftMove,
   onRightMove,
   onLeftTouchActive,
+  onRightTouchActive,
   leftSize,
   rightSize,
   leftColor = '#FF8800',
   rightColor = '#3B82F6',
   leftResetToBottom = false,
 }) => {
+  const leftResetToBottomRef = useRef(leftResetToBottom);
+  useEffect(() => { leftResetToBottomRef.current = leftResetToBottom; }, [leftResetToBottom]);
   const containerRef = useRef<View>(null);
   const containerPos = useRef({ x: 0, y: 0, w: 0, h: 0 });
   const activeTouches = useRef<Map<string, { side: 'left' | 'right' }>>(new Map());
@@ -45,6 +49,13 @@ export const DualJoystick: React.FC<DualJoystickProps> = ({
     return false;
   };
 
+  const hasRightTouch = () => {
+    for (const info of activeTouches.current.values()) {
+      if (info.side === 'right') return true;
+    }
+    return false;
+  };
+
   const getCenter = (side: 'left' | 'right') => {
     const { x, y, w, h } = containerPos.current;
     return side === 'left'
@@ -63,7 +74,7 @@ export const DualJoystick: React.FC<DualJoystickProps> = ({
     leftAnimX.setValue(tx);
     leftAnimY.setValue(ty);
 
-    const x = tx / leftMaxDist;        // derecha = +roll
+    const x = tx / leftMaxDist;        // derecha = +yaw (giro)
     const y = -ty / leftMaxDist;       // arriba = +throttle
 
     onLeftMove(x, y);
@@ -80,8 +91,8 @@ export const DualJoystick: React.FC<DualJoystickProps> = ({
     rightAnimX.setValue(dxClamped);
     rightAnimY.setValue(dyClamped);
 
-    const x = dxClamped / rightMaxDist;  // derecha = +yaw
-    const y = -dyClamped / rightMaxDist; // arriba = +pitch
+    const x = dxClamped / rightMaxDist;  // derecha = +roll (lateral)
+    const y = -dyClamped / rightMaxDist; // arriba = +pitch (avance)
 
     onRightMove(x, y);
   }, [rightMaxDist, rightAnimX, rightAnimY, onRightMove]);
@@ -106,6 +117,7 @@ export const DualJoystick: React.FC<DualJoystickProps> = ({
           onLeftTouchActive?.(true);
           normalizeLeft(t.pageX, t.pageY);
         } else {
+          onRightTouchActive?.(true);
           normalizeRight(t.pageX, t.pageY);
         }
       }
@@ -145,11 +157,14 @@ export const DualJoystick: React.FC<DualJoystickProps> = ({
           onLeftMove(0, -1);
         }
       } else {
-        Animated.parallel([
-          Animated.spring(rightAnimX, { toValue: 0, useNativeDriver: true, tension: 150, friction: 10 }),
-          Animated.spring(rightAnimY, { toValue: 0, useNativeDriver: true, tension: 150, friction: 10 }),
-        ]).start();
-        onRightMove(0, 0);
+        if (!hasRightTouch()) {
+          onRightTouchActive?.(false);
+          Animated.parallel([
+            Animated.spring(rightAnimX, { toValue: 0, useNativeDriver: true, tension: 150, friction: 10 }),
+            Animated.spring(rightAnimY, { toValue: 0, useNativeDriver: true, tension: 150, friction: 10 }),
+          ]).start();
+          onRightMove(0, 0);
+        }
       }
     }
   }, [leftMaxDist, leftAnimX, leftAnimY, rightAnimX, rightAnimY, onLeftMove, onRightMove, onLeftTouchActive]);
@@ -181,9 +196,10 @@ export const DualJoystick: React.FC<DualJoystickProps> = ({
     showThrottle: boolean,
   ) => {
     const stickR = size / 4;
-    const axisLabel = side === 'left' ? 'THR · ROLL' : 'PITCH · YAW';
+    const axisLabel = side === 'left' ? 'ALT · LATERAL' : 'PITCH · YAW';
     return (
-      <View style={{ width: size, height: size + 28, justifyContent: 'center', alignItems: 'center' }}>
+      <View style={{ width: size, height: size + 36, justifyContent: 'center', alignItems: 'center' }}>
+        <Text style={[styles.label, { color }]}>{axisLabel}</Text>
         <View style={{ width: size, height: size, justifyContent: 'center', alignItems: 'center' }}>
           <View style={[styles.base, { width: size, height: size, borderRadius: size / 2, borderColor: color + '4D' }]}>
             <View style={[styles.ring, { width: size * 0.6, height: size * 0.6, borderRadius: size * 0.3, borderColor: color + '26' }]} />
@@ -208,7 +224,6 @@ export const DualJoystick: React.FC<DualJoystickProps> = ({
             <View style={styles.stickInner} />
           </Animated.View>
         </View>
-        <Text style={[styles.label, { color }]}>{axisLabel}</Text>
       </View>
     );
   };
@@ -263,12 +278,11 @@ const styles = StyleSheet.create({
   tickLeft: { width: 10, height: 3, left: '8%' },
   tickRight: { width: 10, height: 3, right: '8%' },
   label: {
-    position: 'absolute',
-    bottom: 2,
-    fontSize: 12,
+    fontSize: 11,
     fontWeight: '700',
     letterSpacing: 1,
     opacity: 0.85,
+    marginBottom: 6,
   },
   throttleTrack: {
     position: 'absolute',

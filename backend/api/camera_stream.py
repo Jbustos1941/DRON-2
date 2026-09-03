@@ -48,9 +48,12 @@ class RealSenseCamera:
         self._width        = 640
         self._height       = 480
         self._fps          = 30
-        self.demo          = False
-        self._rs_active    = False
-        self._rs_pipe      = None
+        self.demo              = False
+        self._rs_active        = False
+        self._rs_pipe          = None
+        self._rs_align         = None
+        self.current_depth_frame = None
+        self._depth_scale      = 0.001
 
     def start(self, width: int = 640, height: int = 480, fps: int = 30, source: str | None = None):
         self._width  = width
@@ -97,7 +100,11 @@ class RealSenseCamera:
                     pipe = rs.pipeline()
                     cfg  = rs.config()
                     cfg.enable_stream(rs.stream.color, width, height, rs.format.bgr8, fps)
-                    pipe.start(cfg)
+                    cfg.enable_stream(rs.stream.depth, width, height, rs.format.z16, fps)
+                    profile = pipe.start(cfg)
+                    depth_sensor = profile.get_device().first_depth_sensor()
+                    self._depth_scale = depth_sensor.get_depth_scale()
+                    self._rs_align  = rs.align(rs.stream.color)
                     self._rs_pipe   = pipe
                     self._rs_active = True
                 except Exception:
@@ -137,8 +144,12 @@ class RealSenseCamera:
         if self._rs_active and self._rs_pipe is not None:
             try:
                 frames = self._rs_pipe.wait_for_frames()
+                if self._rs_align is not None:
+                    frames = self._rs_align.process(frames)
                 cf = frames.get_color_frame()
+                df = frames.get_depth_frame()
                 if cf is not None:
+                    self.current_depth_frame = np.asanyarray(df.get_data()) if df else None
                     return np.asanyarray(cf.get_data())
             except Exception:
                 return None
@@ -167,8 +178,36 @@ class RealSenseCamera:
         while self.running:
             frame = self._grab_frame()
             if frame is not None:
-                markers = detector.detect(frame)
-                overlay = detector.draw_overlay(frame, markers)
+                depth = self.current_depth_frame
+
+                # Punto 1: MTF-01 como fallback de distancia para objetos al frente
+                mtf_fwd = None
+                if _sensor_manager is not None:
+                    try:
+                        mtf_fwd = _sensor_manager.get_forward_distance()
+                    except Exception:
+                        pass
+
+                # En modo demo no hay cámara real — YOLO generaría falsos positivos
+                if self.demo:
+                    markers = []
+                    overlay = frame
+                else:
+                    markers = detector.detect(frame, depth_frame=depth, depth_scale=self._depth_scale,
+                                              mtf_forward_m=mtf_fwd)
+                    overlay = detector.draw_overlay(frame, markers)
+
+                # Punto 2+3: fusionar detecciones en obstacle_map vía SensorManager
+                if _sensor_manager is not None and markers:
+                    try:
+                        _sensor_manager.update_from_vision(
+                            markers,
+                            drone_yaw_deg=_sensor_manager._drone_yaw,
+                            frame_width=frame.shape[1],
+                        )
+                    except Exception:
+                        pass
+
                 _check_auto_avoid(markers)
                 with self.lock:
                     self.current_frame = overlay
@@ -236,6 +275,7 @@ camera = RealSenseCamera()
 detector = VisionDetector()
 _emergency_callback = None
 _last_critical_time = 0
+_sensor_manager = None          # SensorManager inyectado desde rest.init_navigation
 
 
 def set_emergency_callback(cb):
@@ -244,13 +284,21 @@ def set_emergency_callback(cb):
     logger.info("Emergency callback registered")
 
 
+def set_sensor_manager(sm):
+    """Inyecta el SensorManager para que la cámara alimente el obstacle_map."""
+    global _sensor_manager
+    _sensor_manager = sm
+    logger.info("SensorManager wired to camera_stream — visión fusionada con sensores")
+
+
 def _check_auto_avoid(markers: list) -> None:
     global _last_critical_time
     now = time.time()
     critical = [m for m in markers if m.zone == "critical"]
     if critical and (now - _last_critical_time) > 3:
         _last_critical_time = now
-        logger.warning(f"CRITICAL: {len(critical)} object(s) at <{WARNING_DISTANCE_M}m")
+        labels = ', '.join(set(m.label for m in critical))
+        logger.warning(f"CRITICAL: {len(critical)} objeto(s) a <{WARNING_DISTANCE_M}m [{labels}]")
         if _emergency_callback:
             try:
                 _emergency_callback()

@@ -8,6 +8,7 @@ import {
   ActivityIndicator,
   KeyboardAvoidingView,
   Platform,
+  Image,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAuth } from '../context/AuthContext';
@@ -22,6 +23,7 @@ export const LoginScreen: React.FC = () => {
 
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [lockout, setLockout] = useState(0);
@@ -82,10 +84,15 @@ export const LoginScreen: React.FC = () => {
         {/* ── Marca ── */}
         <View style={styles.brand}>
           <View style={styles.brandBadge}>
-            <Text style={styles.brandIcon}>▲</Text>
+            <Image
+              source={require('../../assets/ic_launcher.png')}
+              style={styles.brandIcon}
+              resizeMode="cover"
+            />
           </View>
-          <Text style={styles.brandTitle}>ODD</Text>
-          <Text style={styles.brandSub}>OJO DE DIOS</Text>
+          <Text style={styles.brandTitle}>Ojo de dios</Text>
+          <Text style={styles.brandSub}>CONTROL TÁCTICO · SEGURIDAD</Text>
+          <Text style={styles.brandUni}>UNIVERSITARIA DE COLOMBIA</Text>
         </View>
 
         {/* ── Tarjeta de login ── */}
@@ -105,18 +112,27 @@ export const LoginScreen: React.FC = () => {
           />
 
           <Text style={styles.fieldLabel}>CONTRASEÑA</Text>
-          <TextInput
-            style={styles.input}
-            value={password}
-            onChangeText={setPassword}
-            placeholder="••••••••"
-            placeholderTextColor={C.textDim}
-            secureTextEntry
-            autoCapitalize="none"
-            autoCorrect={false}
-            returnKeyType="go"
-            onSubmitEditing={handleLogin}
-          />
+          <View style={styles.passwordRow}>
+            <TextInput
+              style={[styles.input, styles.passwordInput]}
+              value={password}
+              onChangeText={setPassword}
+              placeholder="mínimo 8 caracteres"
+              placeholderTextColor={C.textDim}
+              secureTextEntry={!showPassword}
+              autoCapitalize="none"
+              autoCorrect={false}
+              returnKeyType="go"
+              onSubmitEditing={handleLogin}
+            />
+            <TouchableOpacity
+              style={styles.eyeBtn}
+              onPress={() => setShowPassword(v => !v)}
+              activeOpacity={0.7}
+            >
+              <Text style={styles.eyeIcon}>{showPassword ? '○' : '●'}</Text>
+            </TouchableOpacity>
+          </View>
 
           {error !== '' && (
             <View style={styles.errorBox}>
@@ -191,9 +207,9 @@ const styles = StyleSheet.create({
     marginBottom: 8,
   },
   brandIcon: {
-    color: C.primary,
-    fontSize: 30,
-    fontWeight: '900',
+    width: 52,
+    height: 52,
+    borderRadius: 12,
   },
   brandTitle: {
     color: C.navy,
@@ -206,6 +222,13 @@ const styles = StyleSheet.create({
     fontSize: 9,
     fontWeight: '700',
     letterSpacing: 2.5,
+  },
+  brandUni: {
+    color: C.primary,
+    fontSize: 8,
+    fontWeight: '700',
+    letterSpacing: 2,
+    marginTop: 2,
   },
 
   card: {
@@ -241,6 +264,33 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontFamily: 'monospace',
     letterSpacing: 1,
+  },
+  passwordRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  passwordInput: {
+    flex: 1,
+    borderTopRightRadius: 0,
+    borderBottomRightRadius: 0,
+    borderRightWidth: 0,
+  },
+  eyeBtn: {
+    backgroundColor: C.bgElevated,
+    borderWidth: 1.5,
+    borderColor: C.hairlineStrong,
+    borderLeftWidth: 0,
+    borderTopRightRadius: theme.radii.md,
+    borderBottomRightRadius: theme.radii.md,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  eyeIcon: {
+    color: C.primary,
+    fontSize: 16,
+    fontWeight: '700',
   },
   errorBox: {
     backgroundColor: C.dangerDim,

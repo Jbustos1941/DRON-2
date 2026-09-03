@@ -41,6 +41,10 @@ class MAVLinkConnection:
         self._post_reconnect = None               # callback después de reconectar con éxito
         self._suppress_probe = False              # Suprimir probes durante ARM/TAKEOFF/misión
 
+        # Mensajes PreArm/Arm de ArduPilot — para diagnóstico de ARM rechazado
+        self._prearm_msgs: list[str] = []
+        self._prearm_lock = threading.Lock()
+
         # Heartbeat health tracking
         self.last_heartbeat: float = 0.0         # timestamp del último HEARTBEAT recibido
         self.heartbeat_healthy = False           # True si se recibió HEARTBEAT recientemente
@@ -82,13 +86,13 @@ class MAVLinkConnection:
                 new_master = mavutil.mavlink_connection(
                     self.device,
                     baud=self.baud,
-                    source_system=255,
+                    source_system=254,  # distinto de Mission Planner (255) para evitar interferencia en mission upload
                 )
                 with self._lock:
                     self.master = new_master
 
                 logger.info("⏳ Esperando heartbeat...")
-                self.master.wait_heartbeat(timeout=5)
+                self.master.wait_heartbeat(timeout=15)
                 self.connected = True
                 self._setup_tcp_keepalive()
                 with self._heartbeat_lock:
@@ -99,6 +103,12 @@ class MAVLinkConnection:
                 with self._probe_lock:
                     self._last_ack_time = time.time()
                     self._probe_fail_count = 0
+                # Si target_system=0 (heartbeat de bridge/GCS, no del Pixhawk),
+                # forzar system=1 para que los comandos lleguen al autopiloto
+                if self.master.target_system == 0:
+                    self.master.target_system = 1
+                    self.master.target_component = 1
+                    logger.warning("⚠️ target_system=0 detectado — forzando system=1 (Pixhawk)")
                 logger.info(f"✅ Conectado (System: {self.master.target_system}, Component: {self.master.target_component})")
                 return True
 
@@ -492,7 +502,7 @@ class MAVLinkConnection:
 
     def wait_ack(self, command_id=None, timeout=5):
         MAV_RESULT_ACCEPTED = 0
-        MAV_RESULT_IN_PROGRESS = 4
+        MAV_RESULT_IN_PROGRESS = 5  # MAVLink spec: 4=FAILED, 5=IN_PROGRESS
         deadline = time.time() + timeout
         while time.time() < deadline:
             with self._ack_lock:

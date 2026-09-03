@@ -67,7 +67,9 @@ export const DroneControlScreen: React.FC = () => {
   const { width: winW, height: winH } = useWindowDimensions();
   const isLandscape = winW > winH;
   const refDim = Math.min(winW, winH);
-  const joySize = isLandscape ? refDim * 0.26 : refDim * 0.18;
+  const joySize = isLandscape
+    ? Math.min(Math.max(refDim * 0.25, 80), 120)
+    : Math.min(Math.max(winW * 0.30, 100), winW * 0.35);
   const panelWidth = winW * 0.72;
 
   const deviceLoc = useDeviceLocation();
@@ -156,7 +158,9 @@ export const DroneControlScreen: React.FC = () => {
   const HOLD_ARM_SECONDS = 3;
   const [holdProgress, setHoldProgress] = useState(0);
   const lastLeftRef = useRef({ x: 0, y: -1 });
+  const lastRightRef = useRef({ x: 0, y: 0 });
   const leftTouchActiveRef = useRef(false);
+  const rightTouchActiveRef = useRef(false);
   const armTriggeredRef = useRef(false);
   const holdStartRef = useRef<number | null>(null);
   const holdTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -185,11 +189,12 @@ export const DroneControlScreen: React.FC = () => {
   const [normalizedValues, setNormalizedValues] = useState({ thrNorm: -1, yaw: 0, pitch: 0, roll: 0 });
   const toPWM = (v: number): number => Math.round(1500 + v * 500);
   const toThrottlePWM = (v: number): number => Math.round(1000 + v * 1000);
+  // Usa PWM real del backend cuando está disponible; fallback a estimación local del joystick
   const pwmDisplay = {
-    thr: toThrottlePWM((normalizedValues.thrNorm + 1) / 2),
-    yaw: toPWM(normalizedValues.yaw),
-    pitch: toPWM(normalizedValues.pitch),
-    roll: toPWM(normalizedValues.roll),
+    thr:   telemetry?.rc_throttle_pwm ?? toThrottlePWM((normalizedValues.thrNorm + 1) / 2),
+    yaw:   telemetry?.rc_yaw_pwm      ?? toPWM(normalizedValues.yaw),
+    pitch: telemetry?.rc_pitch_pwm    ?? toPWM(normalizedValues.pitch),
+    roll:  telemetry?.rc_roll_pwm     ?? toPWM(normalizedValues.roll),
   };
 
   const fcRef = useRef<FlightController | null>(null);
@@ -254,11 +259,11 @@ export const DroneControlScreen: React.FC = () => {
 
   const isHoldCondition = () =>
     leftTouchActiveRef.current &&
+    rightTouchActiveRef.current &&
     !armedRef.current &&
     !armTriggeredRef.current &&
-    connectedRef.current &&
-    lastLeftRef.current.x >= -0.1 && lastLeftRef.current.x <= 0.1 &&
-    lastLeftRef.current.y <= -0.85;
+    lastLeftRef.current.y <= -0.7 &&
+    lastRightRef.current.y <= -0.7;
 
   const cancelHold = () => {
     holdStartRef.current = null;
@@ -308,6 +313,14 @@ export const DroneControlScreen: React.FC = () => {
     if (!active) cancelHold();
   };
 
+  const handleRightTouchActive = (active: boolean) => {
+    rightTouchActiveRef.current = active;
+    if (!active) {
+      lastRightRef.current = { x: 0, y: 0 };
+      cancelHold();
+    }
+  };
+
   const handleLeftJoystick = (x: number, y: number) => {
     let thr = y;
     // Si se alcanzó el límite de altura, no permitir subir más (throttle > neutro)
@@ -326,7 +339,9 @@ export const DroneControlScreen: React.FC = () => {
     rightStickRef.current = { x, y };
     fcRef.current?.setTargetSticks(leftStickRef.current, rightStickRef.current);
     fcRef.current?.start();
+    lastRightRef.current = { x, y };
     setNormalizedValues(prev => ({ ...prev, pitch: y, yaw: x }));
+    evalHold();
   };
 
   const runCommand = async (fn: () => Promise<{ success: boolean; message: string }>) => {
@@ -433,7 +448,7 @@ export const DroneControlScreen: React.FC = () => {
         <View style={[styles.holdFill, { width: `${Math.round(holdProgress * 100)}%` }]} />
       </View>
       <Text style={styles.holdText}>
-        MANTENER {Math.max(1, HOLD_ARM_SECONDS - Math.floor(holdProgress * HOLD_ARM_SECONDS))}s
+        ↓ AMBOS ABAJO {Math.max(1, HOLD_ARM_SECONDS - Math.floor(holdProgress * HOLD_ARM_SECONDS))}s ↓
       </Text>
     </View>
   ) : null;
@@ -476,7 +491,7 @@ export const DroneControlScreen: React.FC = () => {
           </View>
 
           {/* ── CAMERA + METRICS OVERLAY ── */}
-          <View style={[styles.cameraSection, { height: winH * 0.35 }]}>
+          <View style={[styles.cameraSection, { height: Math.min(Math.max(winH * 0.28, 80), 200) }]}>
             <View style={styles.cameraContainer}>
               {cameraState === 'loading' ? (
                 <View style={styles.cameraOff}>
@@ -655,11 +670,12 @@ export const DroneControlScreen: React.FC = () => {
           </View>
 
           {/* ── JOYSTICKS LANDSCAPE ── */}
-          <View style={styles.joystickSectionLandscape}>
+          <View style={[styles.joystickSectionLandscape, { bottom: insets.bottom + 28 }]}>
             <DualJoystick
               onLeftMove={handleLeftJoystick}
               onRightMove={handleRightJoystick}
               onLeftTouchActive={handleLeftTouchActive}
+              onRightTouchActive={handleRightTouchActive}
               leftSize={joySize}
               rightSize={joySize}
               leftColor={AMBER}
@@ -694,6 +710,7 @@ export const DroneControlScreen: React.FC = () => {
               onLeftMove={handleLeftJoystick}
               onRightMove={handleRightJoystick}
               onLeftTouchActive={handleLeftTouchActive}
+              onRightTouchActive={handleRightTouchActive}
               leftSize={joySize}
               rightSize={joySize}
               leftColor={AMBER}
@@ -703,7 +720,7 @@ export const DroneControlScreen: React.FC = () => {
             {holdIndicator}
             <View style={styles.pwmContainer}>
               <View style={styles.pwmCol}>
-                <Text style={styles.joystickLabel}>THR / YAW</Text>
+                <Text style={styles.joystickLabel}>ALT · LATERAL</Text>
                 <View style={styles.pwmRow}>
                   <View style={[styles.pwmChip, { borderColor: BORDER }]}>
                     <Text style={styles.pwmLabel}>THR</Text>
@@ -714,15 +731,15 @@ export const DroneControlScreen: React.FC = () => {
                     </Text>
                   </View>
                   <View style={[styles.pwmChip, { borderColor: BORDER }]}>
-                    <Text style={styles.pwmLabel}>YAW</Text>
-                    <Text style={[styles.pwmValue, { color: pwmDisplay.yaw !== 1500 ? YELLOW : LABEL }]}>
-                      {pwmDisplay.yaw}
+                    <Text style={styles.pwmLabel}>LAT</Text>
+                    <Text style={[styles.pwmValue, { color: pwmDisplay.roll !== 1500 ? AMBER : LABEL }]}>
+                      {pwmDisplay.roll}
                     </Text>
                   </View>
                 </View>
               </View>
               <View style={styles.pwmCol}>
-                <Text style={styles.joystickLabel}>PITCH / ROLL</Text>
+                <Text style={styles.joystickLabel}>PITCH · YAW</Text>
                 <View style={styles.pwmRow}>
                   <View style={[styles.pwmChip, { borderColor: BORDER }]}>
                     <Text style={styles.pwmLabel}>PIT</Text>
@@ -731,9 +748,9 @@ export const DroneControlScreen: React.FC = () => {
                     </Text>
                   </View>
                   <View style={[styles.pwmChip, { borderColor: BORDER }]}>
-                    <Text style={styles.pwmLabel}>RLL</Text>
-                    <Text style={[styles.pwmValue, { color: pwmDisplay.roll !== 1500 ? C.cyan : LABEL }]}>
-                      {pwmDisplay.roll}
+                    <Text style={styles.pwmLabel}>YAW</Text>
+                    <Text style={[styles.pwmValue, { color: pwmDisplay.yaw !== 1500 ? C.cyan : LABEL }]}>
+                      {pwmDisplay.yaw}
                     </Text>
                   </View>
                 </View>
@@ -1086,9 +1103,9 @@ const styles = StyleSheet.create({
   },
   holdOverlay: {
     position: 'absolute',
-    left: '15%',
+    alignSelf: 'center',
     top: '42%',
-    width: 110,
+    width: 160,
     alignItems: 'center',
     gap: 4,
   },
@@ -1232,8 +1249,9 @@ const styles = StyleSheet.create({
 
   // ── Landscape-specific ──
   metricChipsLandscape: {
-    position: 'absolute', top: 30, left: 4, right: 4,
+    position: 'absolute', bottom: 8, left: 4, right: 4,
     flexDirection: 'row', justifyContent: 'center', gap: 3,
+    zIndex: 8,
   },
   landscapeBody: {
     flex: 1,
@@ -1247,9 +1265,8 @@ const styles = StyleSheet.create({
     zIndex: 10,
   },
   joystickSectionLandscape: {
-    position: 'absolute', bottom: 28, left: 0, right: 0,
-    flexDirection: 'row', justifyContent: 'space-around', alignItems: 'center',
-    paddingVertical: 0,
+    position: 'absolute', left: 0, right: 0,
+    flexDirection: 'row', justifyContent: 'space-around', alignItems: 'flex-end',
     zIndex: 10,
   },
   bottomBarLandscape: {

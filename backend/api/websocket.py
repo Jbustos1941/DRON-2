@@ -18,6 +18,10 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+# Almacena los waypoints GPS de la última misión subida para que START_MISSION
+# los pase al NavigationController (evasión + recalculo de ruta con LiDAR).
+_pending_mission_waypoints: list = []
+
 
 class ConnectionManager:
     def __init__(self):
@@ -70,6 +74,10 @@ async def telemetry_broadcaster(mav_controller):
         try:
             if manager.active_connections:
                 telemetry = await get_telemetry_data(mav_controller)
+                if not isinstance(telemetry, dict):
+                    logger.error("get_telemetry_data retornó %s; se omite frame", type(telemetry).__name__)
+                    await asyncio.sleep(0.1)
+                    continue
 
                 # Connection health
                 conn = getattr(mav_controller, "conn", None)
@@ -120,6 +128,23 @@ async def telemetry_broadcaster(mav_controller):
             await asyncio.sleep(1)
 
 
+def _get_nav_status() -> dict:
+    """Estado del NavigationController (modo, waypoint actual, evasión)."""
+    try:
+        from backend.api.rest import nav_controller
+        if nav_controller is not None:
+            s = nav_controller.get_status()
+            return {
+                "nav_mode":             s.get("mode", "IDLE"),
+                "nav_waypoint_index":   s.get("waypoint_index", 0),
+                "nav_total_waypoints":  s.get("total_waypoints", 0),
+                "nav_avoidance_active": s.get("avoidance_active", False),
+            }
+    except Exception:
+        pass
+    return {}
+
+
 def _get_sensor_data():
     try:
         from backend.api.rest import sensor_manager, _external_sensor_data, _external_update_time
@@ -154,22 +179,31 @@ def _get_sensor_data():
 async def get_telemetry_data(mav_controller) -> dict:
     """Extrae telemetría del controlador MAVLink + sensores."""
     try:
-        # Priorizar datos externos del bridge raspberry/
-        from backend.api.rest import _external_mavlink_data, _external_update_time
-        now = time.time()
-        if _external_update_time > 0 and now - _external_update_time < 30 and _external_mavlink_data:
-            tel = dict(_external_mavlink_data)
-            tel.update(_get_sensor_data())
-            return tel
-    except Exception as e:
-        logger.debug("Error obteniendo datos de sensores: %s", e)
+        try:
+            from backend.api.rest import _external_mavlink_data, _external_update_time
+            now = time.time()
+            if _external_update_time > 0 and now - _external_update_time < 30 and _external_mavlink_data:
+                tel = dict(_external_mavlink_data)
+                tel.update(_get_sensor_data())
+                return tel
+        except Exception:
+            pass
 
         telemetry = getattr(mav_controller, "telemetry", None)
         sensors = _get_sensor_data()
 
-        # Soporte simulador
         if telemetry is None and hasattr(mav_controller, "get_telemetry"):
             sim = mav_controller.get_telemetry()
+            rc_data = {}
+            rc = getattr(mav_controller, "rc", None)
+            if rc:
+                rv = rc.get_current_values()
+                rc_data = {
+                    "rc_throttle_pwm": rv.get("throttle_pwm"),
+                    "rc_roll_pwm":     rv.get("roll_pwm"),
+                    "rc_pitch_pwm":    rv.get("pitch_pwm"),
+                    "rc_yaw_pwm":      rv.get("yaw_pwm"),
+                }
             return {
                 "armed":             mav_controller.is_armed(),
                 "mode":              mav_controller.get_mode(),
@@ -187,6 +221,8 @@ async def get_telemetry_data(mav_controller) -> dict:
                 "satellites":        sim.get("gps", {}).get("satellites", 0),
                 "hdop":              sim.get("gps", {}).get("hdop", 0),
                 **sensors,
+                **rc_data,
+                **_get_nav_status(),
             }
 
         if telemetry is None:
@@ -199,6 +235,17 @@ async def get_telemetry_data(mav_controller) -> dict:
         gps      = telemetry.get_gps()      or {}
         battery  = telemetry.get_battery()  or {}
         velocity = telemetry.get_velocity() or {}
+
+        rc_data = {}
+        rc = getattr(mav_controller, "rc", None)
+        if rc:
+            rv = rc.get_current_values()
+            rc_data = {
+                "rc_throttle_pwm": rv.get("throttle_pwm"),
+                "rc_roll_pwm":     rv.get("roll_pwm"),
+                "rc_pitch_pwm":    rv.get("pitch_pwm"),
+                "rc_yaw_pwm":      rv.get("yaw_pwm"),
+            }
 
         return {
             "armed":             mav_controller.is_armed(),
@@ -217,6 +264,8 @@ async def get_telemetry_data(mav_controller) -> dict:
             "satellites":        gps.get("satellites", gps.get("satellites_visible", 0)),
             "hdop":              gps.get("hdop", 0),
             **sensors,
+            **rc_data,
+            **_get_nav_status(),
         }
 
     except Exception as e:
@@ -229,6 +278,7 @@ async def process_command(command: dict, mav_controller) -> dict:
     Procesa comandos recibidos desde el cliente WebSocket.
     Todos los valores RC se esperan NORMALIZADOS (-1.0 a 1.0 / 0.0 a 1.0 para throttle).
     """
+    global _pending_mission_waypoints
     cmd_type = command.get("type", "")
     params   = command.get("params", {})
 
@@ -261,6 +311,10 @@ async def process_command(command: dict, mav_controller) -> dict:
                 rc = getattr(mav_controller, "rc", None)
                 if rc:
                     rc.set_armed(True)
+                    # Si ya estamos en GUIDED, liberar throttle RC
+                    current_mode = mav_controller.get_mode() if hasattr(mav_controller, 'get_mode') else ""
+                    if rc and hasattr(rc, 'set_guided_mode') and current_mode in ("GUIDED", "GUIDED_NOGPS"):
+                        rc.set_guided_mode(True)
             return {"success": success, "message": "Drone armado" if success else "Error armando"}
 
         elif cmd_type == "DISARM":
@@ -275,10 +329,20 @@ async def process_command(command: dict, mav_controller) -> dict:
             altitude = params.get("altitude", 10)
             if not (1 <= altitude <= 10):
                 return {"success": False, "message": "Altitud debe estar entre 1 y 10 metros"}
-            success  = await asyncio.to_thread(mav_controller.takeoff, altitude)
+            # Liberar throttle RC antes de takeoff para que el autopilot controle altura
+            rc = getattr(mav_controller, "rc", None)
+            if rc and hasattr(rc, 'set_guided_mode'):
+                rc.set_guided_mode(True)
+            success = await asyncio.to_thread(mav_controller.takeoff, altitude)
+            if success:
+                if rc:
+                    rc.set_armed(True)
             return {"success": success, "message": f"Despegando a {altitude}m" if success else "Error despegando"}
 
         elif cmd_type == "LAND":
+            rc = getattr(mav_controller, "rc", None)
+            if rc and hasattr(rc, 'set_guided_mode'):
+                rc.set_guided_mode(False)
             success = await asyncio.to_thread(mav_controller.land)
             return {"success": success, "message": "Aterrizando" if success else "Error aterrizando"}
 
@@ -308,13 +372,34 @@ async def process_command(command: dict, mav_controller) -> dict:
             if not rc:
                 return {"success": False, "message": "RC no disponible"}
 
-            # Valores ya normalizados: throttle 0..1, yaw/pitch/roll -1..1
-            rc.set_controls(
-                throttle=params.get("throttle"),
-                yaw=params.get("yaw"),
-                pitch=params.get("pitch"),
-                roll=params.get("roll"),
-            )
+            throttle = params.get("throttle", 0.0)
+            yaw      = params.get("yaw",      0.0)
+            pitch    = params.get("pitch",    0.0)
+            roll     = params.get("roll",     0.0)
+
+            # En GUIDED mode ArduCopter ignora RC_CHANNELS_OVERRIDE.
+            # Traducimos joystick → SET_POSITION_TARGET_LOCAL_NED (velocidades).
+            current_mode = mav_controller.get_mode() if hasattr(mav_controller, 'get_mode') else ""
+            if current_mode in ("GUIDED", "GUIDED_NOGPS"):
+                MAX_SPEED    = 5.0   # m/s horizontal
+                MAX_VZ       = 2.0   # m/s vertical
+                MAX_YAW_RATE = 0.8   # rad/s
+                # throttle: 0=bajar máx, 0.5=neutral, 1=subir máx → vz NED (+ = bajar)
+                vz = -(throttle - 0.5) * 2.0 * MAX_VZ
+                vx = pitch * MAX_SPEED
+                vy = roll  * MAX_SPEED
+                yr = yaw   * MAX_YAW_RATE
+                cmd = getattr(mav_controller, 'cmd', None)
+                if cmd and hasattr(cmd, 'set_velocity'):
+                    try:
+                        await asyncio.to_thread(cmd.set_velocity, vx, vy, vz, yr)
+                    except Exception as e:
+                        logger.warning("set_velocity error: %s", e)
+                return {"success": True, "message": "Velocidad actualizada (GUIDED)",
+                        "vx": round(vx, 2), "vy": round(vy, 2), "vz": round(vz, 2)}
+
+            # Otros modos (LOITER, STABILIZE, etc.): RC override normal
+            rc.set_controls(throttle=throttle, yaw=yaw, pitch=pitch, roll=roll)
             return {"success": True, "message": "RC actualizado", "values": rc.get_current_values()}
 
         elif cmd_type == "RC_RESET":
@@ -401,6 +486,8 @@ async def process_command(command: dict, mav_controller) -> dict:
                         'alt': wp.get('altitude') or wp.get('alt', 10),
                     })
                 success = await asyncio.to_thread(mav_controller.upload_mission, formatted)
+                if success:
+                    _pending_mission_waypoints = formatted
                 return {"success": success, "message": f"Misión con {len(formatted)} waypoints subida" if success else "Error subiendo misión"}
             except Exception as e:
                 return {"success": False, "message": f"Error en misión: {e}"}
@@ -422,12 +509,54 @@ async def process_command(command: dict, mav_controller) -> dict:
             try:
                 abs_wps = waypoints_relative_to_gps(cur_lat, cur_lon, cur_alt, yaw, rel_wps)
                 success = await asyncio.to_thread(mav_controller.upload_mission, abs_wps)
+                if success:
+                    _pending_mission_waypoints = abs_wps
                 return {"success": success, "message": f"Misión con {len(abs_wps)} waypoints subida" if success else "Error subiendo misión"}
             except Exception as e:
                 return {"success": False, "message": f"Error en misión relativa: {e}"}
 
         elif cmd_type == "START_MISSION":
             try:
+                if not _pending_mission_waypoints:
+                    return {"success": False, "message": "No hay waypoints — sube una ruta primero"}
+
+                # 1. ARM automático si no está armado
+                if not mav_controller.is_armed():
+                    logger.info("[START_MISSION] Dron no armado — armando automáticamente...")
+                    await asyncio.to_thread(mav_controller.set_mode, "GUIDED")
+                    armed = await asyncio.to_thread(mav_controller.arm, True)
+                    if not armed:
+                        return {"success": False, "message": "No se pudo armar el dron"}
+                    rc = getattr(mav_controller, "rc", None)
+                    if rc:
+                        rc.set_armed(True)
+                    await asyncio.sleep(1.5)
+
+                # 2. TAKEOFF automático si está en el suelo (altitud < 1 m)
+                tel = mav_controller.get_telemetry() if hasattr(mav_controller, 'get_telemetry') else {}
+                altitude = tel.get('altitude', 0)
+                if altitude < 1.0:
+                    logger.info("[START_MISSION] Despegando a 10 m antes de iniciar ruta...")
+                    _rc = getattr(mav_controller, "rc", None)
+                    if _rc and hasattr(_rc, 'set_guided_mode'):
+                        _rc.set_guided_mode(True)
+                    await asyncio.to_thread(mav_controller.set_mode, "GUIDED")
+                    await asyncio.to_thread(mav_controller.takeoff, 10)
+                    # Esperar hasta que suba (máx 15 s)
+                    for _ in range(30):
+                        await asyncio.sleep(0.5)
+                        tel = mav_controller.get_telemetry() if hasattr(mav_controller, 'get_telemetry') else {}
+                        if tel.get('altitude', 0) >= 5.0:
+                            break
+
+                # 3. Iniciar misión
+                from backend.api.rest import nav_controller as nc
+                if nc is not None:
+                    await asyncio.to_thread(mav_controller.set_mode, "GUIDED")
+                    nc.start_mission(_pending_mission_waypoints)
+                    logger.info("[START_MISSION] Misión iniciada (%d waypoints)", len(_pending_mission_waypoints))
+                    return {"success": True,
+                            "message": f"Armado, despegando y ejecutando ruta ({len(_pending_mission_waypoints)} waypoints)"}
                 success = await asyncio.to_thread(mav_controller.start_mission)
                 return {"success": success, "message": "Misión iniciada" if success else "Error iniciando misión"}
             except Exception as e:
@@ -435,6 +564,10 @@ async def process_command(command: dict, mav_controller) -> dict:
 
         elif cmd_type == "CLEAR_MISSION":
             try:
+                from backend.api.rest import nav_controller as nc
+                if nc is not None:
+                    nc.stop_navigation()
+                _pending_mission_waypoints = []
                 success = await asyncio.to_thread(mav_controller.clear_mission)
                 return {"success": success, "message": "Misión limpiada" if success else "Error limpiando misión"}
             except Exception as e:
@@ -611,7 +744,22 @@ async def websocket_endpoint(websocket: WebSocket):
             rc.on_disconnect()
 
 
-def start_telemetry_broadcast(mav_controller):
-    loop = asyncio.get_event_loop()
-    manager.telemetry_task = loop.create_task(telemetry_broadcaster(mav_controller))
+def start_telemetry_broadcast(mav_controller, loop=None):
+    """Inicia el broadcaster de telemetría. Seguro de llamar desde un thread background."""
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+
+    if running_loop is not None:
+        # Llamado desde contexto async (e.g. lifespan hook async)
+        manager.telemetry_task = running_loop.create_task(telemetry_broadcaster(mav_controller))
+    elif loop is not None and loop.is_running():
+        # Llamado desde thread background — necesitamos run_coroutine_threadsafe
+        async def _create_task():
+            manager.telemetry_task = asyncio.ensure_future(telemetry_broadcaster(mav_controller))
+        asyncio.run_coroutine_threadsafe(_create_task(), loop)
+    else:
+        logger.error("start_telemetry_broadcast: no hay event loop disponible")
+        return
     logger.info("Telemetry broadcaster iniciado")

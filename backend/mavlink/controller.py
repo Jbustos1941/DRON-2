@@ -53,6 +53,7 @@ class MAVController:
             self.return_to_launch = self._sim.rtl
             self.goto = lambda lat, lon, alt: self._sim.goto_position(lat, lon, alt)
             self.kill_motors = lambda: False
+            self.test_motor = self._sim.test_motor
 
             # RC Override simulado: permite que los joysticks funcionen en SIM
             class _DummyConn:
@@ -79,15 +80,23 @@ class MAVController:
         self.rc = RCOverrideController(self.conn)
         self.rc._reconnect_callback = self._rearm_after_failsafe
         self.rc.start()
+        self.conn._rc_controller = self.rc  # exponer para _is_armed()
         # Callback desde telemetría HEARTBEAT para detectar armado real
         self.conn._rc_callback = self.rc.set_armed
         logger.info("RC Override Controller iniciado")
 
     def setup_params(self):
         """Set critical Pixhawk parameters for safe operation."""
+        import os
         params = {
             'DISARM_DELAY': 60,
+            'BRD_SAFETY_DEFLT': 0,  # desactiva safety switch físico — el botón ARM del GCS es la puerta
         }
+        # INDOOR_MODE=1 → deshabilita GPS y fence para pruebas internas sin señal GPS
+        if os.getenv('INDOOR_MODE', '0') == '1':
+            params['ARMING_CHECK'] = 4086  # todos los checks excepto GPS (bit 3)
+            params['FENCE_ENABLE'] = 0     # geofence requiere posición → desactivar indoor
+            logger.warning('⚠️ INDOOR_MODE activo — GPS y fence deshabilitados')
         for name, value in params.items():
             try:
                 result = self.set_param(name, value)
@@ -95,7 +104,14 @@ class MAVController:
             except Exception as e:
                 logger.warning('⚠️ Param set %s failed: %s', name, e)
 
-        # Verificar configuración de RC override (joystick virtual)
+        # Diagnóstico de RC override y fence — en hilo aparte para no bloquear startup
+        import threading
+        threading.Thread(target=self._diagnose_params, daemon=True).start()
+
+    def _diagnose_params(self):
+        """Verificación diagnóstica de parámetros — corre en background."""
+        import time as _time
+        _time.sleep(5)  # dar tiempo al Pixhawk a procesar set_param
         try:
             ov_time = self.read_param_safe('RC_OVERRIDE_TIME')
             if ov_time is not None and ov_time.get('value') == 0:
@@ -105,7 +121,6 @@ class MAVController:
                 logger.warning('⚠️ RC_OPTIONS bit 1 activado — ArduPilot ignora los overrides RC del GCS')
         except Exception as e:
             logger.debug('No se pudo verificar configuración RC override: %s', e)
-
         try:
             fence_en = self.read_param_safe('FENCE_ENABLE')
             if fence_en is not None and fence_en.get('value') == 0:
@@ -230,11 +245,10 @@ class MAVController:
 
     # Basic commands
     def arm(self, force=True):
-        self.rc.set_armed(True)
         try:
             result = self.cmd.arm(force=force)
-            if not result and not self.is_armed():
-                self.rc.set_armed(False)
+            if result:
+                self.rc.set_armed(True)
             return result
         except Exception:
             self.rc.set_armed(False)
@@ -306,7 +320,7 @@ class MAVController:
             return False
 
     def set_param(self, name, value):
-        """Establecer un parámetro y esperar su confirmación"""
+        """Establecer un parámetro y esperar su confirmación via _pending_msgs."""
         try:
             self.master.mav.param_set_send(
                 self.master.target_system,
@@ -316,18 +330,15 @@ class MAVController:
                 mavutil.mavlink.MAV_PARAM_TYPE_REAL32
             )
 
-            # Esperar PARAM_VALUE con el nombre esperado
-            start = time.time()
-            while time.time() - start < 5:
-                msg = self.master.recv_match(type='PARAM_VALUE', blocking=True, timeout=1)
-                if not msg:
-                    continue
-                try:
-                    pid = msg.param_id.decode('utf-8').strip('\x00')
-                except Exception:
-                    pid = str(msg.param_id)
-                if pid == name:
+            # Esperar PARAM_VALUE desde el caché del read_loop — clave por param_id
+            key = f'PARAM_VALUE:{name}'
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                with self.conn._pending_msgs_lock:
+                    msg = self.conn._pending_msgs.pop(key, None)
+                if msg is not None:
                     return msg.param_value
+                time.sleep(0.05)
             raise TimeoutError("No se confirmó el parámetro")
         except Exception as e:
             logger.error(f"Error setting param {name}: {e}")
@@ -341,21 +352,21 @@ class MAVController:
                 name.encode('utf-8'),
                 -1
             )
-
-            msg = self.master.recv_match(type='PARAM_VALUE', blocking=True, timeout=3)
-            if not msg:
-                raise TimeoutError("No se recibió PARAM_VALUE")
-
-            try:
-                pid = msg.param_id.decode('utf-8').strip('\x00')
-            except Exception:
-                pid = str(msg.param_id)
-
-            return {
-                'param_id': pid,
-                'value': msg.param_value,
-                'type': msg.param_type
-            }
+            # Leer desde caché del read_loop (mismo patrón que set_param) para
+            # evitar llamadas concurrentes a recv_match que corrompen pymavlink
+            key = f'PARAM_VALUE:{name}'
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                with self.conn._pending_msgs_lock:
+                    msg = self.conn._pending_msgs.pop(key, None)
+                if msg is not None:
+                    try:
+                        pid = msg.param_id.decode('utf-8').strip('\x00')
+                    except Exception:
+                        pid = str(msg.param_id)
+                    return {'param_id': pid, 'value': msg.param_value, 'type': msg.param_type}
+                time.sleep(0.05)
+            raise TimeoutError("No se recibió PARAM_VALUE")
         except Exception as e:
             logger.error(f"Error getting param {name}: {e}")
             raise
@@ -366,11 +377,12 @@ class MAVController:
         if not waypoints:
             raise ValueError("No waypoints provided")
 
-        # Pausar _read_loop para evitar race condition
-        with self.conn.pause_read():
-            return self._do_upload_mission(waypoints)
+        # Sin pause_read() — el _read_loop almacena MISSION_REQUEST en _pending_msgs
+        return self._do_upload_mission(waypoints)
 
     def _do_upload_mission(self, waypoints):
+        # Lee de _pending_msgs — el _read_loop almacena MISSION_REQUEST/ACK allí
+        # Sin recv_match directo → sin WinError 10038 en Windows TCP
         try:
             count = len(waypoints)
             self.master.mav.mission_count_send(
@@ -378,45 +390,65 @@ class MAVController:
                 self.master.target_component,
                 count
             )
+            logger.info(f"MISSION_COUNT enviado ({count} waypoints)")
 
             start_time = time.time()
+            sent_seqs = set()
 
             while True:
-                # Esperar petición de misión (usando protected para evitar race con _read_loop)
-                msg = self.conn.recv_match_protected('MISSION_REQUEST_INT', timeout=5)
-                if not msg:
-                    if time.time() - start_time > 10:
-                        raise TimeoutError("Timeout waiting for MISSION_REQUEST_INT")
+                if time.time() - start_time > 15:
+                    raise TimeoutError(f"Timeout subiendo misión (enviados {len(sent_seqs)}/{count})")
+
+                # Leer de _pending_msgs (llenado por _read_loop, sin race de socket)
+                msg = None
+                with self.conn._pending_msgs_lock:
+                    for mtype in ('MISSION_REQUEST_INT', 'MISSION_REQUEST', 'MISSION_ACK'):
+                        m = self.conn._pending_msgs.pop(mtype, None)
+                        if m is not None:
+                            msg = m
+                            break
+
+                if msg is None:
+                    time.sleep(0.05)
+                    continue
+
+                msg_type = msg.get_type()
+
+                if msg_type == 'MISSION_ACK':
+                    if len(sent_seqs) == count:
+                        logger.info(f"Misión subida OK — {count} wps, ACK={msg.type}")
+                        return True
                     continue
 
                 req_seq = msg.seq
                 if req_seq < 0 or req_seq >= count:
-                    logger.warning(f"Received invalid mission request seq={req_seq}")
                     continue
 
+                sent_seqs.add(req_seq)
                 wp = waypoints[req_seq]
-                lat = int(wp['lat'] * 1e7)
-                lon = int(wp['lon'] * 1e7)
-                alt = float(wp.get('alt', 10.0))
+                lat_f = float(wp['lat'])
+                lon_f = float(wp['lon'])
+                alt_f = float(wp.get('alt', 10.0))
 
-                # Enviar MISSION_ITEM_INT
-                self.master.mav.mission_item_int_send(
-                    self.master.target_system,
-                    self.master.target_component,
-                    req_seq,
-                    mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
-                    mavutil.mavlink.MAV_CMD_NAV_WAYPOINT,
-                    0, 1, 0, 0, 0, 0,
-                    lat, lon, alt
-                )
-
-                if req_seq == count - 1:
-                    # Esperar ACK (protected contra race con _read_loop)
-                    ack = self.conn.recv_match_protected('MISSION_ACK', timeout=5)
-                    if ack:
-                        return True
-                    else:
-                        raise TimeoutError("No se recibió MISSION_ACK")
+                if msg_type == 'MISSION_REQUEST_INT':
+                    self.master.mav.mission_item_int_send(
+                        self.master.target_system, self.master.target_component,
+                        req_seq,
+                        mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
+                        mavutil.mavlink.MAV_CMD_NAV_WAYPOINT,
+                        0, 1, 0, 0, 0, 0,
+                        int(lat_f * 1e7), int(lon_f * 1e7), alt_f
+                    )
+                else:
+                    self.master.mav.mission_item_send(
+                        self.master.target_system, self.master.target_component,
+                        req_seq,
+                        mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT,
+                        mavutil.mavlink.MAV_CMD_NAV_WAYPOINT,
+                        0, 1, 0, 0, 0, 0,
+                        lat_f, lon_f, alt_f
+                    )
+                logger.info(f"Waypoint {req_seq+1}/{count} enviado ({msg_type})")
 
         except Exception as e:
             logger.error(f"Error uploading mission: {e}")

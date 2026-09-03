@@ -195,6 +195,12 @@ class DroneTelemetry:
                         except Exception:
                             text = str(msg.text)
                         print(f"[MAVLINK-DEBUG] STATUSTEXT: {text}", flush=True)
+                        # Capturar mensajes PreArm/Arm para diagnóstico de ARM rechazado
+                        text_lower = text.lower()
+                        if "prearm" in text_lower or "arm" in text_lower:
+                            with self.conn._prearm_lock:
+                                self.conn._prearm_msgs.append(text.strip())
+                                self.conn._prearm_msgs = self.conn._prearm_msgs[-5:]
                         if not self.conn._ekf_ready.is_set() and ("tilt alignment complete" in text or "yaw alignment complete" in text):
                             self.conn._ekf_ready.set()
                             logger.info("✅ EKF alignment detected: %s", text)
@@ -212,6 +218,15 @@ class DroneTelemetry:
                             self.conn._pending_acks[msg.command] = msg
                             logger.info(f"COMMAND_ACK stored: cmd={msg.command} result={msg.result}")
                         self.conn.update_ack_time()
+                    # Guardar PARAM_VALUE para set_param / get_param — clave por param_id
+                    # para evitar race condition con múltiples parámetros simultáneos
+                    elif mtype == "PARAM_VALUE":
+                        with self.conn._pending_msgs_lock:
+                            try:
+                                pid = msg.param_id.decode('utf-8').strip('\x00')
+                            except Exception:
+                                pid = str(msg.param_id)
+                            self.conn._pending_msgs[f'PARAM_VALUE:{pid}'] = msg
                     # Guardar mensajes de misión para upload_mission
                     elif mtype in ("MISSION_REQUEST_INT", "MISSION_REQUEST", "MISSION_ACK"):
                         with self.conn._pending_msgs_lock:
@@ -301,6 +316,10 @@ class DroneTelemetry:
                 }
             
             elif msg_type == "HEARTBEAT":
+                # Solo procesar heartbeats del autopilot (sysid=1)
+                # Ignorar heartbeats de GCS (base_mode=0) que sobreescriben armed=False
+                if msg.get_srcSystem() != 1:
+                    return
                 self.conn.update_heartbeat()
                 was_armed = self.data['armed']
                 self.data['armed'] = bool(
